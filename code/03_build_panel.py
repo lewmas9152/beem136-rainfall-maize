@@ -35,7 +35,7 @@ panel["complete_lags"] = panel[lagcols].notna().all(axis=1).astype(int)
 
 diag = pd.DataFrame([
     {"Step": "Price observations (robustness sample)", "Rows": len(panel)},
-    {"Step": "...matched to a rainfall record", "Rows": int((panel["_merge"] == "both").sum())},
+    {"Step": "...with rainfall in the same month", "Rows": int(panel["rain_mm"].notna().sum())},
     {"Step": f"...with rainfall lags 0-{config.MAX_LAG} all available",
      "Rows": int(panel["complete_lags"].sum())},
     {"Step": "...of which in main sample",

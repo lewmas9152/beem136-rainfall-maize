@@ -3,16 +3,21 @@
 * WFP prices: a snapshot is committed in data/raw/, so this step only downloads it if the
   file is missing (or with --refresh). Re-downloading gives a newer file than the one the
   paper was built on.
-* CHIRPS rainfall: monthly GeoTIFFs for Africa are downloaded into a git-ignored cache
-  (data/raw/chirps_cache/). Files already present are skipped, so reruns are quick.
+* CHIRPS rainfall: monthly GeoTIFFs for Africa are downloaded from Digital Earth Africa's
+  public S3 copy into a git-ignored cache (data/raw/chirps_cache/). Files already present
+  are skipped, so reruns are quick.
 """
 import argparse
 import datetime as dt
 import json
-import time
+from concurrent.futures import ThreadPoolExecutor
 
+import boto3
 import pandas as pd
 import requests
+from botocore import UNSIGNED
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 import config
 
@@ -40,36 +45,59 @@ def download_wfp(refresh: bool = False) -> None:
     print("WFP prices: downloaded", info["resource_url"])
 
 
+def s3_client():
+    return boto3.client(
+        "s3", region_name=config.CHIRPS_REGION,
+        config=Config(signature_version=UNSIGNED,          # public bucket: no account needed
+                      connect_timeout=15, read_timeout=60,
+                      retries={"max_attempts": 3}, max_pool_connections=16))
+
+
+def list_available(s3) -> set:
+    """All object keys under the CHIRPS prefix (about 1,100 keys, two or three pages)."""
+    keys = set()
+    for page in s3.get_paginator("list_objects_v2").paginate(
+            Bucket=config.CHIRPS_BUCKET, Prefix=config.CHIRPS_PREFIX):
+        keys.update(o["Key"] for o in page.get("Contents", []))
+    return keys
+
+
 def download_chirps() -> None:
     config.CHIRPS_CACHE.mkdir(parents=True, exist_ok=True)
+    s3 = s3_client()
+    try:                                   # fail fast instead of retrying 256 times
+        available = list_available(s3)
+    except (BotoCoreError, ClientError) as e:
+        raise SystemExit(f"Cannot reach s3://{config.CHIRPS_BUCKET}/ "
+                         f"({type(e).__name__}). Check your internet connection.")
+
     months = pd.date_range(config.RAIN_START, config.RAIN_END, freq="MS")
-    missing, new = [], 0
-    for i, m in enumerate(months):
-        path = config.CHIRPS_CACHE / f"chirps-v2.0.{m.year}.{m.month:02d}.tif.gz"
-        if path.exists():
-            continue
-        url = config.CHIRPS_URL.format(year=m.year, month=m.month)
-        for attempt in range(3):
-            try:
-                r = requests.get(url, timeout=120)
-                break
-            except requests.RequestException:
-                time.sleep(2 * (attempt + 1))
-        else:
-            missing.append(f"{m:%Y-%m} (network error)")
-            continue
-        if r.status_code == 200:
-            tmp = path.with_suffix(".part")
-            tmp.write_bytes(r.content)
+    todo, missing = [], []
+    for m in months:
+        name = config.chirps_filename(m)
+        if config.CHIRPS_PREFIX + name not in available:
+            missing.append(f"{m:%Y-%m}")                    # not published (yet)
+        elif not (config.CHIRPS_CACHE / name).exists():
+            todo.append(name)
+
+    def fetch(name):
+        path = config.CHIRPS_CACHE / name
+        tmp = path.with_suffix(".part")
+        try:
+            s3.download_file(config.CHIRPS_BUCKET, config.CHIRPS_PREFIX + name, str(tmp))
             tmp.rename(path)               # rename only when complete: no half-written files
-            new += 1
-        else:
-            missing.append(f"{m:%Y-%m} (HTTP {r.status_code})")
-        if (i + 1) % 24 == 0:
-            print(f"  CHIRPS: {i + 1}/{len(months)} months checked")
-    print(f"CHIRPS: {new} new files downloaded, {len(months) - len(missing)} of "
-          f"{len(months)} months available; missing: {missing if missing else 'none'}")
+            return None
+        except (BotoCoreError, ClientError) as e:
+            return f"{name}: {type(e).__name__}"
+
+    print(f"CHIRPS: {len(months) - len(missing)} months published, {len(todo)} to download")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        errors = [e for e in pool.map(fetch, todo) if e]
     (config.CHIRPS_CACHE / "MISSING.txt").write_text("\n".join(missing))
+    print(f"CHIRPS: downloaded {len(todo) - len(errors)} files; "
+          f"months not published: {missing if missing else 'none'}")
+    if errors:
+        raise SystemExit(f"{len(errors)} downloads failed, e.g. {errors[:3]}. Rerun to resume.")
 
 
 if __name__ == "__main__":
